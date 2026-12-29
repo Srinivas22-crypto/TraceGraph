@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TraceGraph</title>
+<style>
+  :root { --bg:#f5f7f6; --panel:#fff; --ink:#17211e; --soft:#5a6763; --line:#d5ddda;
+          --hot:#c2410c; --hotbg:#fdeee5; --warn:#a16207; --warnbg:#fdf6dc; --ok:#0f766e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111816; --panel:#19221f; --ink:#e7eeeb; --soft:#9caaa5; --line:#33403b;
+            --hot:#fb8a4f; --hotbg:#40210f; --warn:#e3b83c; --warnbg:#362c0d; --ok:#4fc4b5; } }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.5 system-ui,sans-serif }
+  header { padding:20px 24px 12px; display:flex; flex-wrap:wrap; gap:16px 28px; align-items:end }
+  h1 { font-size:22px; margin:0 auto 0 0 }
+  h2 { font-size:16px; margin:0 0 12px }
+  label { display:grid; gap:3px; font-size:13px; color:var(--soft) }
+  select, button, summary { font:inherit; min-height:38px }
+  select { color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:0 10px }
+  button { color:#fff; background:#0f766e; border:0; border-radius:6px; padding:0 16px; cursor:pointer; font-weight:600 }
+  :focus-visible { outline:3px solid var(--ok); outline-offset:2px }
+  main { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:16px; padding:8px 24px 32px }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; min-width:0 }
+  .wide { grid-column:1/-1; overflow-x:auto }
+  .graph { overflow-x:auto }
+  svg { display:block; min-width:620px; width:100%; height:auto }
+  svg text { font:13px system-ui,sans-serif; fill:var(--ink) }
+  .legend { display:flex; flex-wrap:wrap; gap:6px 18px; font-size:13px; color:var(--soft); margin-top:10px }
+  .key { display:inline-block; width:14px; height:14px; border-radius:4px; border:2px solid; vertical-align:-2px; margin-right:5px }
+  ol { margin:0; padding:0; list-style:none }
+  li.s { padding:12px 0; border-top:1px solid var(--line) }
+  li.s:first-child { border:0; padding-top:0 }
+  .row { display:flex; justify-content:space-between; gap:12px; font-weight:600 }
+  .fault { color:var(--soft); font-size:13px }
+  ul { margin:6px 0 0; padding-left:18px; font-size:14px }
+  #truth { margin-top:12px; padding-top:12px; border-top:1px solid var(--line) }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums }
+  th,td { text-align:right; padding:7px 10px; border-bottom:1px solid var(--line); white-space:nowrap }
+  th:first-child,td:first-child { text-align:left }
+  th { font-size:13px; color:var(--soft) }
+  tr.us td { font-weight:700 }
+  p.note { color:var(--soft); font-size:14px; margin:10px 0 0 }
+  #error { color:var(--hot); padding:0 24px }
+  @media (max-width:900px) { main { grid-template-columns:minmax(0,1fr); padding:8px 14px 24px } header { padding:16px 14px 8px } }
+</style>
+</head>
+<body>
+<header>
+  <h1>TraceGraph</h1>
+  <label>Fault<select id="fault"><option value="">Random</option><option>latency</option><option>error</option><option>cpu</option><option>memory</option><option>network</option></select></label>
+  <label>Services<select id="services"><option>8</option><option selected>12</option><option>18</option><option>26</option></select></label>
+  <label>Services without tracing<select id="blind"><option value="0">None</option><option value="0.2">About 20%</option></select></label>
+  <button id="go">Simulate new incident</button>
+</header>
+<div id="error" role="alert"></div>
+<main>
+  <section>
+    <h2>Service graph</h2>
+    <div class="graph" id="graph"></div>
+    <div class="legend">
+      <span><i class="key" style="border-color:var(--hot);background:var(--hotbg)"></i>Top suspect</span>
+      <span><i class="key" style="border-color:var(--warn);background:var(--warnbg)"></i>Slower or failing</span>
+      <span><i class="key" style="border-color:var(--line)"></i>Normal</span>
+      <span>Arrows go from caller to callee</span>
+    </div>
+  </section>
+  <section aria-live="polite">
+    <h2>Most likely root causes</h2>
+    <ol id="suspects"></ol>
+    <div id="truth"></div>
+  </section>
+  <section class="wide">
+    <h2>Accuracy on simulated systems not seen in training</h2>
+    <div id="results"></div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const pct = x => (100 * x).toFixed(1) + "%";
+let seed = 1;
+
+function draw(d) {
+  const names = d.suspects.map(s => s.service).sort();
+  const info = Object.fromEntries(d.suspects.map(s => [s.service, s]));
+  // Column = longest distance from an entry point. The cap stops cycles in real traces.
+  const depth = Object.fromEntries(names.map(n => [n, 0]));
+  for (let i = 0; i < names.length; i++)
+    for (const [a, b] of d.edges) depth[b] = Math.min(names.length, Math.max(depth[b], depth[a] + 1));
+  const levels = [...new Set(Object.values(depth))].sort((a, b) => a - b);
+  const cols = levels.map(v => names.filter(n => depth[n] === v));
+  const W = 104, H = 34, gapX = 38, gapY = 22, pos = {};
+  // Order each column by the average position of its callers, to reduce crossings.
+  cols.forEach((col, c) => {
+    const key = n => { const p = d.edges.filter(e => e[1] === n && pos[e[0]]).map(e => pos[e[0]].f);
+      return p.length ? p.reduce((x, y) => x + y) / p.length : 0; };
+    col.map(n => [key(n), n]).sort((a, b) => a[0] - b[0]).forEach(([, n], r) => pos[n] = {c, r, f: (r + .5) / col.length});
+  });
+  const rows = Math.max(...cols.map(c => c.length));
+  const width = Math.max(620, cols.length * (W + gapX) - gapX + 8), height = rows * (H + gapY) + 8;
+  for (const n of names) { const p = pos[n]; p.x = 4 + p.c * (W + gapX); p.y = p.f * height - H / 2; }
+  const top = d.suspects[0].service;
+  const edges = d.edges.map(([a, b]) => {
+    const p = pos[a], q = pos[b], x1 = p.x + W, y1 = p.y + H / 2, x2 = q.x - 3, y2 = q.y + H / 2, m = (x2 - x1) / 2;
+    return `<path d="M${x1} ${y1}C${x1 + m} ${y1} ${x2 - m} ${y2} ${x2} ${y2}" fill="none" stroke="var(--soft)" opacity=".55" stroke-width="1.4" marker-end="url(#a)"/>`;
+  }).join("");
+  const nodes = names.map(n => {
+    const p = pos[n], hot = n === top, bad = info[n].affected;
+    const [line, fill] = hot ? ["--hot", "--hotbg"] : bad ? ["--warn", "--warnbg"] : ["--line", "--panel"];
+    const label = n.length > 13 ? n.slice(0, 12) + "…" : n;
+    return `<g><title>${esc(n)}</title><rect x="${p.x}" y="${p.y}" width="${W}" height="${H}" rx="7" fill="var(${fill})" stroke="var(${line})" stroke-width="2"/><text x="${p.x + W / 2}" y="${p.y + 22}" text-anchor="middle">${esc(label)}</text></g>`;
+  }).join("");
+  $("graph").innerHTML = `<svg viewBox="0 0 ${width} ${height}" style="min-width:${Math.max(620, Math.round(width * .7))}px" role="img" aria-label="Service call graph. Top suspect: ${esc(top)}"><defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="var(--soft)"/></marker></defs>${edges}${nodes}</svg>`;
+}
+
+function list(d) {
+  $("suspects").innerHTML = d.suspects.slice(0, 3).map((s, i) =>
+    `<li class="s"><div class="row"><span>${i + 1}. ${esc(s.service)}</span><span>${s.score.toFixed(2)}</span></div>
+     <div class="fault">Likely fault: ${esc(s.fault)}</div>
+     <ul>${s.evidence.map(e => `<li>${esc(e)}</li>`).join("")}</ul></li>`).join("");
+  if (!d.truth) { $("truth").textContent = ""; return; }
+  const rank = d.suspects.findIndex(s => s.service === d.truth.service) + 1;
+  $("truth").innerHTML = `Injected fault: <b>${esc(d.truth.fault)}</b> in <b>${esc(d.truth.service)}</b>. ` +
+    (rank === 1 ? "The model ranked it first." : `The model ranked it number ${rank}.`);
+}
+
+async function simulate() {
+  $("error").textContent = ""; $("go").disabled = true;
+  try {
+    const r = await fetch("/api/simulate", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({seed, services: +$("services").value, fault: $("fault").value || null, blind_rate: +$("blind").value})});
+    if (!r.ok) throw new Error();
+    const d = await r.json(); draw(d); list(d); seed++;
+  } catch { $("error").textContent = "Couldn't run the simulation. Check that the server is running and the model is trained."; }
+  $("go").disabled = false;
+}
+
+async function results() {
+  const r = await fetch("/api/results");
+  if (!r.ok) { $("results").textContent = "No results yet. Run python -m tracegraph.train"; return; }
+  const {splits, seeds} = await r.json();
+  const s = [["test_unseen", "Unseen systems"], ["test_large", "Larger systems"], ["test_blind", "20% without tracing"]];
+  const names = Object.keys(splits.test_unseen.methods);
+  $("results").innerHTML = `<table><thead><tr><th>Method</th>${s.map(([, t]) => `<th>${t}: top 1</th><th>top 3</th>`).join("")}</tr></thead><tbody>` +
+    names.map(n => `<tr class="${n === "TraceGraph GNN" ? "us" : ""}"><td>${esc(n)}</td>${s.map(([k]) => { const m = splits[k].methods[n]; return `<td>${pct(m.top1)}</td><td>${pct(m.top3)}</td>`; }).join("")}</tr>`).join("") +
+    `</tbody></table><p class="note">Trained models are averaged over ${seeds} runs. This is synthetic data, so real incidents will score differently.</p>`;
+}
+$("go").onclick = simulate;
+simulate(); results();
+</script>
+</body>
+</html>
